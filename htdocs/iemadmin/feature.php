@@ -1,5 +1,31 @@
 <?php
-use Html2Text\Html2Text;
+require_once "../../include/facebook_text.php";
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['facebook_preview'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    if (!isset($_POST['preview_story'], $_POST['preview_at']) ||
+        !is_string($_POST['preview_story']) || !is_string($_POST['preview_at'])) {
+        http_response_code(400);
+        echo json_encode(['error' => 'Invalid preview request.']);
+        exit;
+    }
+    try {
+        $previewAt = new DateTime($_POST['preview_at'], new DateTimeZone("America/Chicago"));
+    } catch (Exception $e) {
+        http_response_code(400);
+        echo json_encode(['error' => 'Invalid publication time.']);
+        exit;
+    }
+    try {
+        echo json_encode([
+            'text' => facebook_story_text($_POST['preview_story'], feature_permalink($previewAt)),
+        ], JSON_THROW_ON_ERROR);
+    } catch (RuntimeException | JsonException $e) {
+        http_response_code(500);
+        echo json_encode(['error' => 'Could not generate the Facebook preview.']);
+    }
+    exit;
+}
 
 // Need session to track state
 session_start();
@@ -8,7 +34,6 @@ require_once "/opt/iem/config/settings.inc.php";
 require_once "/opt/iem/include/database.inc.php";
 require_once "/opt/iem/include/forms.php";
 require_once "../../include/myview.php";
-require_once "../../include/html2text.php";
 require_once "../../include/facebook_graph.php";
 
 $msgs = array();
@@ -88,6 +113,12 @@ $story = isset($_REQUEST["story"]) ? $_REQUEST["story"] : null;
 $title = isset($_REQUEST["title"]) ? $_REQUEST["title"] : null;
 $caption = isset($_REQUEST["caption"]) ? $_REQUEST["caption"] : null;
 $tags = isset($_REQUEST["tags"]) ? $_REQUEST["tags"] : null;
+$facebookTextEdited = isset($_POST['facebook_text_override']) &&
+    $_POST['facebook_text_override'] === 'yes';
+if ($facebookTextEdited && (!isset($_POST['facebook_text']) || !is_string($_POST['facebook_text']))) {
+    http_response_code(400);
+    exit('Invalid Facebook text.');
+}
 $voting = (isset($_REQUEST["voting"]) && $_REQUEST["voting"] == "yes") ? 't' : 'f';
 $mediasuffix = isset($_REQUEST["mediasuffix"]) ? $_REQUEST["mediasuffix"] : "png";
 $media_height = get_int404("media_height", null);
@@ -128,10 +159,17 @@ if (!is_null($story) && !is_null($title)) {
         die("Abort as title is not unique!");
     }
 
-    $permalink = sprintf(
-        "https://mesonet.agron.iastate.edu/onsite/features/cat.php?day=%s",
-        $publish_at->format("Y-m-d")
-    );
+    $permalink = feature_permalink($publish_at);
+    $postToFacebook = isset($_REQUEST["facebook"]) && $_REQUEST["facebook"] == "yes";
+    if ($postToFacebook) {
+        try {
+            $facebookMessage = $facebookTextEdited
+                ? $_POST['facebook_text'] : facebook_story_text($story, $permalink);
+        } catch (RuntimeException $e) {
+            http_response_code(500);
+            exit('Could not generate the Facebook text: ' . htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8'));
+        }
+    }
     $thumbnail = sprintf(
         "https://mesonet.agron.iastate.edu/onsite/features/%s.%s",
         $publish_at->format("Y/m/ymd"),
@@ -150,11 +188,10 @@ if (!is_null($story) && !is_null($title)) {
         ),
     );
 
-    if (isset($_REQUEST["facebook"]) && $_REQUEST["facebook"] == "yes") {
-        $html = new Html2Text($story);
+    if ($postToFacebook) {
         $data = facebook_post_data(
             $permalink,
-            $html->getText(),
+            $facebookMessage,
             $at_str != "" ? $publish_at->getTimestamp() : null,
             $appurl
         );
@@ -202,6 +239,7 @@ if (!is_null($story) && !is_null($title)) {
 }
 
 $t = new MyView();
+$t->jsextra = '<script src="feature.js"></script>';
 
 // Default timestamp is 5:30 AM tomorrow
 $dt = new DateTime();
@@ -236,7 +274,7 @@ $t->content = <<<EOF
 <br /><input type="text" name="title" size="80" /></p>
 
 <p>Enter Story:
-<br /><textarea name='story' rows="20" cols="70"></textarea></p>
+<br /><textarea id="story" name="story" rows="20" cols="70"></textarea></p>
 
 <p>Caption:
 <br /><input type="text" name="caption" size="80" /></p>
@@ -261,13 +299,20 @@ $t->content = <<<EOF
 <br /><input id="fb" type="checkbox" name="facebook" value="yes" />
 <label for="fb">Yes</label></p>
 
+<p><label for="facebook_text">Facebook text preview (editable):</label>
+<br /><textarea id="facebook_text" name="facebook_text" rows="10" cols="70" disabled></textarea>
+<input type="hidden" id="facebook_text_override" name="facebook_text_override" value="no" />
+<br /><button type="button" id="facebook_text_regenerate" disabled>Regenerate from story</button>
+<br /><span id="facebook_text_status" role="status">Preview requires JavaScript.
+Facebook text will be generated from the story when publishing.</span></p>
+
 <p>Allow Voting:
 <br /><input type="checkbox" name="voting" value="yes" checked="checked" id="voting" />
 <label for="voting">Yes</label></p>
 
 <p><input type="checkbox" id="at_on" name="at_on" checked="checked">
 <label for="at_on">Publish at Iowa Timestamp</label>:
-<br /><input type="text" name="at" value="{$at}" /></p>
+<br /><input type="text" id="at" name="at" value="{$at}" /></p>
 
 <p><input type="submit" value="Go!" /></p>
 </form>
