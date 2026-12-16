@@ -9,7 +9,7 @@ require_once "/opt/iem/include/database.inc.php";
 require_once "/opt/iem/include/forms.php";
 require_once "../../include/myview.php";
 require_once "../../include/html2text.php";
-require_once "../../include/Facebook/autoload.php";
+require_once "../../include/facebook_graph.php";
 
 $msgs = array();
 
@@ -33,20 +33,12 @@ $st_get_at = iem_pg_prepare($mesosite, "SELECT propvalue from properties WHERE "
     "propname = $1");
 $st_insert_at = iem_pg_prepare($mesosite, "INSERT into properties(propname, " .
     "propvalue) VALUES ($1, $2)");
-$st_delete_at = iem_pg_prepare($mesosite, "DELETE from properties WHERE " .
-    "propname = $1");
+$st_update_at = iem_pg_prepare($mesosite, "UPDATE properties SET propvalue = $1 " .
+    "WHERE propname = $2");
 
 global $fb_feature_secret;
-$fb = new \Facebook\Facebook([
-    'app_id' => '148705700931',
-    'app_secret' => $fb_feature_secret,
-    'default_graph_version' => 'v5.0'
-]);
-$helper = $fb->getRedirectLoginHelper();
-// https://developers.facebook.com/docs/permissions/reference/pages_manage_posts
-$permissions = ['pages_manage_posts'];
+$appId = '148705700931';
 $callback = 'https://iemapps.agron.iastate.edu/iemadmin/feature.php';
-$loginUrl = $helper->getLoginUrl($callback, $permissions);
 
 // Do we have a token in the database?
 $rs = pg_execute($mesosite, $st_get_at, array(TOKEN_NAME));
@@ -57,29 +49,38 @@ if (pg_num_rows($rs) == 0) {
     $msgs[] = "Found access_token within the database.";
 }
 
-// If we have a token, try to use it
-if ($accessToken) {
-    try {
-        $fb->setDefaultAccessToken($accessToken);
-        $msgs[] = "Set access_token for facebook client.";
-    } catch (Exception $e) {
-        $msgs[] = "Error: " . $e->getMessage();
-    }
-}
-
 // If we got a response with a token to save, save it
 try {
-    $res = $helper->getAccessToken();
-    if ($res) {
-        $accessToken = $res;
-        $msgs[] = "Saving acccess_token to database.";
-        pg_execute($mesosite, $st_insert_at, array(TOKEN_NAME, $accessToken));
-        $fb->setDefaultAccessToken($accessToken);
+    if (isset($_GET['code']) || isset($_GET['error'])) {
+        facebook_validate_state($_GET['state'] ?? null);
+        if (isset($_GET['error'])) {
+            throw new RuntimeException('Facebook login was declined or failed.');
+        }
+        if (!is_string($_GET['code']) || $_GET['code'] === '') {
+            throw new RuntimeException('Facebook login did not return an authorization code.');
+        }
+        $res = facebook_graph_request('GET', '/oauth/access_token', [
+            'client_id' => $appId,
+            'client_secret' => $fb_feature_secret,
+            'redirect_uri' => $callback,
+            'code' => $_GET['code'],
+        ]);
+        if (empty($res['access_token']) || !is_string($res['access_token'])) {
+            throw new RuntimeException('Facebook did not return an access token.');
+        }
+        $saved = pg_num_rows($rs) === 0
+            ? pg_execute($mesosite, $st_insert_at, array(TOKEN_NAME, $res['access_token']))
+            : pg_execute($mesosite, $st_update_at, array($res['access_token'], TOKEN_NAME));
+        if ($saved === false) {
+            throw new RuntimeException('Could not save the Facebook access token.');
+        }
+        $accessToken = $res['access_token'];
+        $msgs[] = "Saved access_token to database.";
     }
-} catch (Facebook\Exceptions\FacebookSDKException $e) {
-    // There was an error communicating with Graph
+} catch (RuntimeException $e) {
     $msgs[] = "Error: " . $e->getMessage();
 }
+$loginUrl = facebook_login_url($appId, $callback);
 
 $javascripturl = isset($_REQUEST["javascripturl"]) ? $_REQUEST["javascripturl"] : null;
 $appurl = isset($_REQUEST["appurl"]) ? $_REQUEST["appurl"] : null;
@@ -99,15 +100,17 @@ $app = "";
 
 if ($accessToken) {
     try {
-        $response = $fb->get('/me');
-        $userNode = $response->getGraphUser();
-        $app .= "Hello, " . $userNode->getName();
-    } catch (Facebook\Exceptions\FacebookSDKException $e) {
+        $response = facebook_graph_request('GET', '/me', ['fields' => 'name'], $accessToken, $fb_feature_secret);
+        if (empty($response['name']) || !is_string($response['name'])) {
+            throw new RuntimeException('Facebook did not return a user name.');
+        }
+        $app .= "Hello, " . htmlspecialchars($response['name'], ENT_QUOTES, 'UTF-8') . ". ";
+    } catch (RuntimeException $e) {
         $msgs[] = "Error: " . $e->getMessage();
     }
-} else {
-    $app .= "<a href=\"$loginUrl\">Login</a>";
 }
+$app .= '<a href="' . htmlspecialchars($loginUrl, ENT_QUOTES, 'UTF-8') .
+    '">' . ($accessToken ? 'Reconnect Facebook' : 'Login') . '</a>';
 
 if (!is_null($story) && !is_null($title)) {
     $at_str = isset($_REQUEST["at_on"]) ? $_REQUEST["at"] : "";
@@ -149,37 +152,42 @@ if (!is_null($story) && !is_null($title)) {
 
     if (isset($_REQUEST["facebook"]) && $_REQUEST["facebook"] == "yes") {
         $html = new Html2Text($story);
-        // https://developers.facebook.com/docs/graph-api/reference/v2.12/page/feed#custom-image
-        $data = [
-            'link' => $permalink,
-            'message' => $html->getText(),
-        ];
-        if ($at_str != "") {
-            $data["scheduled_publish_time"] = $publish_at->getTimestamp();
-            $data["published"] = false;
-        }
-        if (!is_null($appurl)){
-            $alink = "https://mesonet.agron.iastate.edu$appurl";
-            if (substr($appurl, 0, 1) !== "/"){
-                $alinke = $appurl;
-            }
-            $data["actions"] = json_encode(Array(
-                "link" => $alink,
-                "name" => "IEM Generator App",
-            ));
+        $data = facebook_post_data(
+            $permalink,
+            $html->getText(),
+            $at_str != "" ? $publish_at->getTimestamp() : null,
+            $appurl
+        );
+        if ($at_str != "" && !is_null($appurl)) {
+            $msgs[] = "Facebook scheduled posts cannot include an app action link.";
         }
         $story_fbid = null;
+        $postSubmitted = false;
         try {
             // Get a page access token to use
-            $response = $fb->get('/157789644737?fields=access_token');
-            $fbid = $response->getGraphNode();
-            $response = $fb->post('/157789644737/feed', $data, $fbid["access_token"]);
-            $fbid = $response->getGraphNode();
-            $story_fbid = explode("_", $fbid['id']);
-            $story_fbid = $story_fbid[1];
-        } catch (Facebook\Exceptions\FacebookSDKException $e) {
-            // There was an error communicating with Graph
+            if (!$accessToken) {
+                throw new RuntimeException('Log in to Facebook before publishing.');
+            }
+            $response = facebook_graph_request(
+                'GET', '/157789644737', ['fields' => 'access_token'], $accessToken, $fb_feature_secret
+            );
+            if (empty($response['access_token']) || !is_string($response['access_token'])) {
+                throw new RuntimeException('Facebook did not return a Page access token.');
+            }
+            $postSubmitted = true;
+            $response = facebook_graph_request(
+                'POST', '/157789644737/feed', $data, $response['access_token'], $fb_feature_secret
+            );
+            if (!isset($response['id']) || !is_string($response['id']) ||
+                !preg_match('/^(?:157789644737_)?([0-9]+)$/', $response['id'], $matches)) {
+                throw new RuntimeException('Facebook accepted the post but returned an unexpected post ID; check the Page before retrying.');
+            }
+            $story_fbid = $matches[1];
+        } catch (RuntimeException $e) {
             $msgs[] = "Error: " . $e->getMessage();
+            if ($postSubmitted) {
+                $msgs[] = "Check the Facebook Page before retrying; the post may have been created.";
+            }
         }
         if ($story_fbid) {
             $msgs[] = sprintf(
@@ -203,6 +211,9 @@ $at = $dt->format('Y-m-d\\TH:i:s');
 
 $logmsgs = "<ul>";
 foreach ($msgs as $msg) {
+    if (strncmp($msg, 'Error: ', 7) === 0) {
+        $msg = htmlspecialchars($msg, ENT_QUOTES, 'UTF-8');
+    }
     $logmsgs .= sprintf("<li>%s</li>", $msg);
 }
 
