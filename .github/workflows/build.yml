@@ -31,7 +31,7 @@ jobs:
 
     - name: Run Memcached container
       run: |
-        docker run -d --name iem_memcached -p 11211:11211 memcached:latest
+        docker run -d --name iem_memcached -p 11211:11211 ghcr.io/daemonless/memcached:pkg-latest
 
     - name: Add /etc/hosts entries
       run: |
